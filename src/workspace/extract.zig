@@ -1,7 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-pub const Limits = struct { entries: usize, bytes: u64, depth: usize, path_bytes: usize };
+pub const Limits = struct { entries: usize, bytes: u64, depth: usize, path_bytes: usize, execution_deadline_ns: ?i128 = null };
 pub const Kind = enum { directory, regular, symlink, hardlink, special };
 pub const Entry = struct { path: []const u8, kind: Kind, size: u64 = 0 };
 const staging_prefix = ".extract-";
@@ -14,7 +14,14 @@ pub const BundleLimits = struct {
     unpacked_bytes: u64,
     depth: usize,
     path_bytes: usize,
+    execution_deadline_ns: ?i128 = null,
 };
+
+fn checkDeadline(io: std.Io, deadline: ?i128) !void {
+    if (deadline) |at| {
+        if (std.Io.Clock.boot.now(io).nanoseconds >= at) return error.StandardRunTimeout;
+    }
+}
 
 /// Bundle v1 uses uncompressed USTAR with a required first regular entry
 /// named manifest.json. The manifest describes all remaining regular files.
@@ -35,6 +42,7 @@ pub fn materializeInputs(io: std.Io, parent: std.Io.Dir, workspace_name: []const
         .bytes = limits.unpacked_bytes,
         .depth = limits.depth,
         .path_bytes = limits.path_bytes,
+        .execution_deadline_ns = limits.execution_deadline_ns,
     }, TarSource{
         .allocator = allocator,
         .reader = archive,
@@ -88,6 +96,7 @@ const TarSource = struct {
         var has_runner = false;
         var previous: ?[]const u8 = null;
         for (manifest.files) |file| {
+            try checkDeadline(writer.io, writer.limits.execution_deadline_ns);
             try validatePath(file.path, writer.limits);
             if (!std.unicode.utf8ValidateSlice(file.path) or isReservedBundlePath(file.path)) return error.InvalidArchivePath;
             if (previous) |path| if (std.mem.order(u8, path, file.path) != .lt) return error.BundleFileOrder;
@@ -429,6 +438,7 @@ fn lockParent(io: std.Io, directory: std.Io.Dir) !std.Io.Dir {
 /// The parent must be private, stable, and opened with iteration enabled.
 /// The source returns success only after validating the entire archive.
 pub fn materialize(io: std.Io, workspace_parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, limits: Limits, source: anytype) !void {
+    try checkDeadline(io, limits.execution_deadline_ns);
     try validatePath(name, .{ .entries = 1, .bytes = 0, .depth = 1, .path_bytes = 255 });
     if (std.mem.startsWith(u8, name, staging_prefix)) return error.ReservedWorkspaceName;
     const parent = try lockParent(io, workspace_parent);
@@ -451,6 +461,7 @@ pub fn materialize(io: std.Io, workspace_parent: std.Io.Dir, name: []const u8, a
     defer writer.deinit();
     try source.readEntries(&writer);
     try writer.finish();
+    try checkDeadline(io, limits.execution_deadline_ns);
     try io.checkCancel();
     const previous = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(previous);
@@ -513,7 +524,7 @@ pub const Writer = struct {
                 try self.record(prefix, .file);
                 const file = try parent.createFile(self.io, component, .{ .exclusive = true, .permissions = .fromMode(0o600) });
                 defer file.close(self.io);
-                try copyBody(self.io, file, payload.?, entry.size, hashes);
+                try copyBody(self.io, file, payload.?, entry.size, hashes, self.limits.execution_deadline_ns);
                 try file.sync(self.io);
                 try syncDir(parent);
                 self.bytes += entry.size;
@@ -572,10 +583,11 @@ fn readPayload(payload: *std.Io.Reader, chunk: []u8) !void {
     };
 }
 
-fn copyBody(io: std.Io, file: std.Io.File, payload: *std.Io.Reader, size: u64, hashes: ?PayloadHashes) !void {
+fn copyBody(io: std.Io, file: std.Io.File, payload: *std.Io.Reader, size: u64, hashes: ?PayloadHashes, deadline: ?i128) !void {
     var remaining = size;
     var buffer: [32 * 1024]u8 = undefined;
     while (remaining > 0) {
+        try checkDeadline(io, deadline);
         const chunk = buffer[0..@intCast(@min(remaining, buffer.len))];
         try readPayload(payload, chunk);
         if (hashes) |pair| {

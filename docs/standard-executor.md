@@ -14,6 +14,16 @@ restart. A run that already entered final reporting may commit its result
 before its lease expires. A pending cancellation prevents further lease
 extension and prevents automatic retry after expiry.
 
+Standard and queued Lua workers save the execution deadline before ACKing the
+job. A restart on the same Linux boot does not reset the budget. After a host
+reboot, or when recovering an old claim without a saved deadline, execution
+does not start with a fresh budget. An already journaled report is replayed
+instead of executing again. When execution runs out of time under a live
+lease, the worker stops the run and records `RUN_FINISHED` with outcome
+`timeout`; if the lease is lost, Backend recovery remains authoritative.
+Short transient renewal failures are retried while there is still a safe lease
+margin. Drain in-flight jobs before upgrading existing workers where possible.
+
 `src/standard/contract.zig` owns the initial Backend/Invoker contract. The
 outer bundle remains the common USTAR v1 format; it must declare
 `execution_format: "standard"` and version 1. `standard.json` is a separate,

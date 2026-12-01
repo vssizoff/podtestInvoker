@@ -30,6 +30,7 @@ pub fn prepare(io: std.Io, allocator: std.mem.Allocator, spool_path: []const u8,
     errdefer spool.remove(io, spool_path, "bundle.tar") catch {};
     try spool.get(io, spool_path, spool_limits, "source.bin", inputs.source.url, inputs.source.descriptor, options);
     errdefer spool.remove(io, spool_path, "source.bin") catch {};
+    _ = try options.remainingTimeout(io);
     const dir = try spool.openLocked(io, spool_path);
     defer dir.close(io);
     const bundle = try dir.openFile(io, "bundle.tar", .{ .follow_symlinks = false });
@@ -40,7 +41,9 @@ pub fn prepare(io: std.Io, allocator: std.mem.Allocator, spool_path: []const u8,
     var source_buffer: [4096]u8 = undefined;
     var bundle_reader = bundle.reader(io, &bundle_buffer);
     var source_reader = source.reader(io, &source_buffer);
-    try extract.materializeInputs(io, parent, workspace_name, allocator, limits, &bundle_reader.interface, inputs.bundle.descriptor.bytes, inputs.bundle.descriptor.sha256, expected_format, expected_version, .{
+    var bounded = limits;
+    bounded.execution_deadline_ns = options.execution_deadline_ns;
+    try extract.materializeInputs(io, parent, workspace_name, allocator, bounded, &bundle_reader.interface, inputs.bundle.descriptor.bytes, inputs.bundle.descriptor.sha256, expected_format, expected_version, .{
         .reader = &source_reader.interface,
         .bytes = inputs.source.descriptor.bytes,
         .sha256 = inputs.source.descriptor.sha256,

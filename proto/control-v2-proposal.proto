@@ -1,3 +1,4 @@
+// DRAFT ONLY: not a supported wire contract or an input to code generation.
 syntax = "proto3";
 package podtest.invoker.v1;
 option go_package = "podtest/internal/invokerpb";

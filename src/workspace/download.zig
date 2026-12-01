@@ -9,7 +9,23 @@ pub const Options = struct {
     /// Caller reserves these bytes in the workspace before calling get.
     byte_budget: u64,
     cancelled: ?*const std.atomic.Value(bool) = null,
+    execution_deadline_ns: ?i128 = null,
+
+    pub fn remainingTimeout(self: Options, io: std.Io) !u32 {
+        const deadline = self.execution_deadline_ns orelse return self.timeout_ms;
+        const ms = @divFloor(deadline - std.Io.Clock.boot.now(io).nanoseconds, std.time.ns_per_ms);
+        if (ms <= 0) return error.StandardRunTimeout;
+        return @intCast(@min(ms, self.timeout_ms));
+    }
 };
+
+test "download timeout respects the remaining execution budget" {
+    const io = std.testing.io;
+    var options: Options = .{ .origin = "https://example.invalid", .timeout_ms = 1000, .byte_budget = 0 };
+    try std.testing.expectEqual(@as(u32, 1000), try options.remainingTimeout(io));
+    options.execution_deadline_ns = std.Io.Clock.boot.now(io).nanoseconds;
+    try std.testing.expectError(error.StandardRunTimeout, options.remainingTimeout(io));
+}
 
 extern fn curl_global_init(c_long) c_int;
 extern fn curl_global_cleanup() void;
@@ -42,13 +58,16 @@ pub fn get(io: std.Io, dir: std.Io.Dir, name: []const u8, url: [:0]const u8, des
     var staging = try dir.createFileAtomic(io, name, .{ .permissions = .fromMode(0o600) });
     defer staging.deinit(io);
     var sink: Sink = .{ .io = io, .file = staging.file, .remaining = descriptor.bytes, .cancelled = options.cancelled };
-    const result = podtest_artifact_get(url.ptr, options.origin.ptr, if (options.ca_file) |path| path.ptr else null, options.timeout_ms, Sink.write, Sink.isCancelled, &sink);
+    const result = podtest_artifact_get(url.ptr, options.origin.ptr, if (options.ca_file) |path| path.ptr else null, try options.remainingTimeout(io), Sink.write, Sink.isCancelled, &sink);
     if (sink.failure) |failure| return failure;
     switch (result) {
         0 => {},
         2 => return error.ArtifactUrlRejected,
         3 => return error.ArtifactTlsFailure,
-        4 => return error.ArtifactTimeout,
+        4 => {
+            _ = try options.remainingTimeout(io);
+            return error.ArtifactTimeout;
+        },
         5 => return error.ArtifactTransientFailure,
         6 => return error.ArtifactHttpRejected,
         7 => return error.ArtifactCancelled,

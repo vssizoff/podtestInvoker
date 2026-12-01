@@ -66,7 +66,7 @@ pub fn run(init: std.process.Init, config: core.Config, journal: janitor.Journal
         if (once or stopping(signals)) return;
     }
     const url = init.environ_map.get("PODTEST_NATS_URL") orelse return error.MissingNatsUrl;
-    const connection = try nats.Client.connect(init.gpa, io, url, .{});
+    const connection = try nats.Client.connect(init.gpa, io, url, try queueOptions(init, url, is_lua));
     defer connection.deinit();
     var js = try nats.jetstream.JetStream.init(connection, .{});
     var consumer = try Consumer.bind(&js, "PODTEST_JUDGING", if (is_lua) "podtest-scripted-lua" else "podtest-standard", if (is_lua) "podtest.judging.lua.v1" else "podtest.judging.jobs.v1");
@@ -99,6 +99,26 @@ pub fn run(init: std.process.Init, config: core.Config, journal: janitor.Journal
     }
 }
 
+fn queueOptions(init: std.process.Init, url: []const u8, is_lua: bool) !nats.Options {
+    const profile = init.environ_map.get("PODTEST_NATS_PROFILE") orelse return .{};
+    if (profile.len == 0) return .{};
+    if (!std.mem.eql(u8, profile, "protected")) return error.UnknownNatsProfile;
+    const prefix = "tls://";
+    if (!std.mem.startsWith(u8, url, prefix) or std.mem.indexOfAny(u8, url[prefix.len..], "@,/?# \t\r\n") != null)
+        return error.InvalidProtectedNatsUrl;
+    const ca = init.environ_map.get("PODTEST_NATS_CA") orelse return error.MissingNatsCA;
+    const seed = init.environ_map.get("PODTEST_NATS_CONSUMER_SEED") orelse return error.MissingNatsSeed;
+    if (!std.fs.path.isAbsolute(ca) or !std.fs.path.isAbsolute(seed)) return error.InvalidNatsCredentialPath;
+    return .{
+        .tls_required = true,
+        .tls_handshake_first = true,
+        .tls_ca_file = ca,
+        .nkey_seed_file = seed,
+        .discover_servers = false,
+        .inbox_prefix = if (is_lua) "_INBOX.podtest.lua" else "_INBOX.podtest.standard",
+    };
+}
+
 const Handler = struct {
     service: Service,
     journal: janitor.Journal,
@@ -121,13 +141,48 @@ const Handler = struct {
         return .{ .granted = .{ .fencing_token = &self.token, .expires_unix = grant.expires } };
     }
 
-    pub fn persist(_: *Handler, _: job.Job, _: delivery.Lease) !void {} // Claim fsynced the intent and grant.
+    pub fn persist(self: *Handler, assignment: job.Job, _: delivery.Lease) !void {
+        // Claim already fsynced the intent and grant. Do not ACK until the
+        // original execution deadline is durable as well.
+        const dir = try self.openRun(assignment.run_id);
+        defer dir.close(self.service.io);
+        try Deadline.persist(self.service.io, dir, self.timeout);
+    }
 
     pub fn start(self: *Handler, assignment: job.Job, _: delivery.Lease) !void {
         // The assignment itself occupies the sole Backend slot. Even if the
         // capacity withdrawal times out, handle the already-ACKed job.
         self.service.heartbeat() catch |err| std.log.warn("withdrawing Standard capacity: {s}", .{@errorName(err)});
-        try self.execute(assignment);
+        try self.executeWithRetry(assignment);
+    }
+
+    fn executeWithRetry(self: *Handler, assignment: job.Job) !void {
+        // Keep an unresolved durable report for the next process rather than
+        // blocking the sole slot indefinitely while the control plane is down.
+        const retry_budget = 30 * std.time.ns_per_s;
+        var first_failure: ?i128 = null;
+        while (!stopping(self.signals)) {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            var attempt = self.*;
+            attempt.service.allocator = arena.allocator();
+            attempt.execute(assignment) catch |err| switch (err) {
+                error.ControlRetry => {
+                    // Don't pull a second job while this one has durable state
+                    // to finish. Reopen it without moving its deadline.
+                    const now = std.Io.Clock.boot.now(self.service.io).nanoseconds;
+                    if (first_failure) |first| {
+                        if (now - first >= retry_budget) return err;
+                    } else first_failure = now;
+                    try std.Io.sleep(self.service.io, .fromMilliseconds(500), .awake);
+                    continue;
+                },
+                error.LeaseInactive, error.LeaseExpired => return,
+                error.WorkerStopping => return,
+                else => return err,
+            };
+            return;
+        }
     }
 
     fn recover(self: *Handler) !bool {
@@ -146,10 +201,8 @@ const Handler = struct {
             const record = try worker.service.loadClaim(run_id);
             if ((record.job.execution_format == .scripted_lua) != (self.lua_command != null)) continue;
             if (try worker.hasMarker(run_id, "done")) continue;
-            worker.execute(record.job) catch |err| switch (err) {
-                error.LeaseInactive, error.LeaseExpired => continue,
-                else => return err,
-            };
+            if (try worker.hasMarker(run_id, "lease-ended")) continue;
+            try worker.executeWithRetry(record.job);
             return true;
         }
         return false;
@@ -160,51 +213,80 @@ const Handler = struct {
         return exists(self.service.io, self.outputs, path);
     }
 
+    fn openRun(self: Handler, run_id: []const u8) !std.Io.Dir {
+        const io = self.service.io;
+        self.outputs.createDir(io, run_id, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
+        try phase3.sync(self.outputs);
+        return self.outputs.openDir(io, run_id, .{ .iterate = true, .follow_symlinks = false });
+    }
+
     fn execute(self: *Handler, assignment: job.Job) !void {
         const svc = self.service;
         const io = svc.io;
         const a = svc.allocator;
         const run_id = assignment.run_id;
         if (stopping(self.signals)) return error.WorkerStopping;
-        self.outputs.createDir(io, run_id, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
-        try phase3.sync(self.outputs);
-        const dir = try self.outputs.openDir(io, run_id, .{ .iterate = true, .follow_symlinks = false });
+        const dir = try self.openRun(run_id);
         defer dir.close(io);
-        if (try exists(io, dir, "done")) return;
+        if (try exists(io, dir, "done") or try exists(io, dir, "lease-ended")) return;
+        self.executeRun(assignment, dir) catch |err| switch (err) {
+            error.LeaseInactive, error.LeaseExpired => {
+                const cleanup = try self.journal.sweepRun(a, self.client, self.signals, run_id);
+                if (cleanup.rejected != 0 or cleanup.unresolved != 0) return error.ContainerRecoveryPending;
+                try mark(io, dir, "lease-ended");
+            },
+            else => return err,
+        };
+    }
+
+    fn executeRun(self: *Handler, assignment: job.Job, dir: std.Io.Dir) !void {
+        const svc = self.service;
+        const io = svc.io;
+        const a = svc.allocator;
+        const run_id = assignment.run_id;
         var box = try Outbox.open(io, svc.root, 64 << 20);
         defer box.close();
         if (try exists(io, dir, "cancel-first")) {
             const ticket = try svc.loadTicket(run_id);
-            try self.reportCancellation(dir, &box, ticket, run_id);
+            try self.reportTerminal(dir, &box, ticket, run_id, "cancel-first", .cancelled);
+        } else if (try exists(io, dir, "timeout-first")) {
+            const ticket = try svc.loadTicket(run_id);
+            try self.reportTerminal(dir, &box, ticket, run_id, "timeout-first", .timeout);
+        } else if (try exists(io, dir, "error-first")) {
+            const ticket = try svc.loadTicket(run_id);
+            try self.reportTerminal(dir, &box, ticket, run_id, "error-first", .infrastructure_error);
         } else if (try exists(io, dir, "report-ready")) {
             try box.flushRun(a, run_id, svc.channel);
         } else {
             const record = try svc.loadClaim(run_id);
             const grant = try svc.pinAssigned(assignment, record.epoch);
             const ticket = try svc.loadTicket(run_id);
-            var control = try Supervisor.init(self.*, ticket, run_id, grant.expires);
+            var control = try Supervisor.init(self.*, ticket, run_id, grant.expires, try Deadline.load(io, dir));
             self.executeAssigned(assignment, dir, &box, record, ticket, &control) catch |err| {
-                if (err != error.RunCancellationRequested) return err;
-                const cleanup = try self.journal.sweepRun(a, self.client, self.signals, run_id);
-                if (cleanup.rejected != 0 or cleanup.unresolved != 0) return error.ContainerRecoveryPending;
-                try box.flushRun(a, run_id, svc.channel);
-                _ = try persistOrdinal(io, dir, &box, a, run_id, "cancel-first", 1);
-                try self.reportCancellation(dir, &box, ticket, run_id);
+                const terminal: struct { marker: []const u8, result: rpc.ResultEvent.Result } = switch (err) {
+                    error.RunCancellationRequested => .{ .marker = "cancel-first", .result = .cancelled },
+                    error.StandardRunTimeout => .{ .marker = "timeout-first", .result = .timeout },
+                    error.JobInputUnavailable => .{ .marker = "error-first", .result = .infrastructure_error },
+                    else => return err,
+                };
+                try self.reportTerminal(dir, &box, ticket, run_id, terminal.marker, terminal.result);
             };
         }
         try mark(io, dir, "done");
         try box.compact(a);
     }
 
-    fn reportCancellation(self: *Handler, dir: std.Io.Dir, box: *Outbox, ticket: Service.Ticket, run_id: []const u8) !void {
+    fn reportTerminal(self: *Handler, dir: std.Io.Dir, box: *Outbox, ticket: Service.Ticket, run_id: []const u8, marker: []const u8, result: rpc.ResultEvent.Result) !void {
         const svc = self.service;
         const a = svc.allocator;
-        const ordinal = try persistOrdinal(svc.io, dir, box, a, run_id, "cancel-first", 1);
+        const ordinal = try persistOrdinal(svc.io, dir, box, a, run_id, marker, 1);
+        const cleanup = try self.journal.sweepRun(a, self.client, self.signals, run_id);
+        if (cleanup.rejected != 0 or cleanup.unresolved != 0) return error.ContainerRecoveryPending;
         var event: rpc.ResultEvent = .{
             .identity = .{ .invoker = try a.dupeSentinel(u8, ticket.invoker_id, 0), .epoch = try a.dupeSentinel(u8, ticket.epoch, 0), .attempt = try a.dupeSentinel(u8, ticket.attempt_id, 0), .run = try a.dupeSentinel(u8, run_id, 0), .token = ticket.token },
             .submission = try a.dupeSentinel(u8, ticket.submission_id, 0),
             .timestamp_ms = @intCast(std.Io.Clock.real.now(svc.io).toMilliseconds()),
-            .result = .cancelled,
+            .result = result,
         };
         _ = try box.enqueueAt(a, run_id, ordinal, &event);
         try box.flushRun(a, run_id, svc.channel);
@@ -222,7 +304,16 @@ const Handler = struct {
         control.finalizing = finalizing_marked or try exists(io, dir, "result-first");
         try control.checkpoint();
         if (!(try exists(io, dir, "execution/result.json"))) {
-            try svc.prepare(assignment, record.epoch);
+            var preparation = svc;
+            preparation.options.execution_deadline_ns = control.timeout_at;
+            preparation.prepare(assignment, record.epoch) catch |err| switch (err) {
+                error.ArtifactHttpRejected, error.ArtifactTimeout, error.ArtifactTransientFailure, error.ArtifactSizeMismatch, error.ArtifactDigestMismatch => {
+                    try control.checkpoint();
+                    std.log.warn("input preparation failed for run {s}: {s}", .{ run_id, @errorName(err) });
+                    return error.JobInputUnavailable;
+                },
+                else => return err,
+            };
             // An interrupted executor cannot have produced artifact intents
             // until result.json exists. Its private output can be rebuilt.
             try dir.deleteTree(io, "execution");
@@ -294,7 +385,10 @@ const LiveProgress = struct {
             .test_id = test_id,
         };
         _ = try self.box.enqueueAt(self.allocator, run_id, self.ordinal, &event);
-        try self.box.flushRun(self.allocator, run_id, self.control);
+        self.box.flushRun(self.allocator, run_id, self.control) catch |err| switch (err) {
+            error.ControlRetry => {}, // The event is durable; later flushes preserve order.
+            else => return err,
+        };
         self.ordinal += 1;
     }
 
@@ -345,7 +439,7 @@ const Supervisor = struct {
     failure: ?anyerror = null,
     finalizing: bool = false,
 
-    fn init(worker: Handler, ticket: Service.Ticket, run_id: []const u8, expires: i64) !Supervisor {
+    fn init(worker: Handler, ticket: Service.Ticket, run_id: []const u8, expires: i64, timeout_at: i128) !Supervisor {
         const a = worker.service.allocator;
         const now = phase3.now(worker.service.io);
         // Keep the guard's token in separately owned storage across return by value.
@@ -356,7 +450,7 @@ const Supervisor = struct {
             .identity = .{ .invoker = try a.dupeSentinel(u8, ticket.invoker_id, 0), .epoch = try a.dupeSentinel(u8, ticket.epoch, 0), .attempt = try a.dupeSentinel(u8, ticket.attempt_id, 0), .run = try a.dupeSentinel(u8, run_id, 0), .token = ticket.token },
             .guard = try lease.Guard.init(.{ .invoker_id = ticket.invoker_id, .process_epoch = ticket.epoch, .attempt_id = ticket.attempt_id, .run_id = run_id, .token = token }, expires, now),
             .signals = worker.signals,
-            .timeout_at = now.monotonic_ns + @as(i128, worker.timeout) * std.time.ns_per_s,
+            .timeout_at = timeout_at,
             .renew_at = now.monotonic_ns,
         };
     }
@@ -364,17 +458,32 @@ const Supervisor = struct {
     fn checkpoint(self: *Supervisor) !void {
         const now = phase3.now(self.io);
         if (stopping(self.signals)) return error.WorkerStopping;
-        if (now.monotonic_ns >= self.timeout_at) return error.StandardRunTimeout;
         if (!self.guard.active(now)) return error.LeaseInactive;
-        if (now.monotonic_ns < self.renew_at and self.guard.deadline_ns - now.monotonic_ns > 15 * std.time.ns_per_s) return;
-        const renewed = try self.channel.renew(&self.identity);
+        if (!self.finalizing and std.Io.Clock.boot.now(self.io).nanoseconds >= self.timeout_at) return error.StandardRunTimeout;
+        const margin = 15 * std.time.ns_per_s;
+        if (now.monotonic_ns < self.renew_at and self.guard.deadline_ns - now.monotonic_ns > margin) return;
+        if (self.guard.deadline_ns - now.monotonic_ns <= margin) return error.LeaseInactive;
+        const remaining = self.guard.deadline_ns - now.monotonic_ns - margin;
+        const until_timeout = if (self.finalizing) remaining else @min(remaining, self.timeout_at - std.Io.Clock.boot.now(self.io).nanoseconds);
+        const timeout_ms: u32 = @intCast(@min(1000, @divFloor(@max(0, until_timeout), std.time.ns_per_ms)));
+        if (timeout_ms == 0) return if (until_timeout == remaining) error.LeaseInactive else error.StandardRunTimeout;
+        const renewed = self.channel.renewWithin(&self.identity, timeout_ms) catch |err| switch (err) {
+            error.ControlRetry => {
+                const received = phase3.now(self.io);
+                if (!self.guard.active(received) or self.guard.deadline_ns - received.monotonic_ns <= margin) return error.LeaseInactive;
+                if (!self.finalizing and std.Io.Clock.boot.now(self.io).nanoseconds >= self.timeout_at) return error.StandardRunTimeout;
+                self.renew_at = received.monotonic_ns + 500 * std.time.ns_per_ms;
+                return;
+            },
+            else => return err,
+        };
         const received = phase3.now(self.io);
         if (!self.guard.active(received)) return error.LeaseInactive;
         if (renewed.cancel_requested != 0 and !self.finalizing) return error.RunCancellationRequested;
         const expires = renewed.expires;
         if (expires > self.guard.expires_unix) try self.guard.renew(self.guard.identity, expires, received);
         if (expires < self.guard.expires_unix or self.guard.deadline_ns - received.monotonic_ns <= 15 * std.time.ns_per_s) return error.LeaseInactive;
-        if (received.monotonic_ns >= self.timeout_at) return error.StandardRunTimeout;
+        if (!self.finalizing and std.Io.Clock.boot.now(self.io).nanoseconds >= self.timeout_at) return error.StandardRunTimeout;
         if (stopping(self.signals)) return error.WorkerStopping;
         self.renew_at = now.monotonic_ns + 5 * std.time.ns_per_s;
     }
@@ -391,9 +500,73 @@ const Supervisor = struct {
 
     pub fn report(self: *Supervisor, wire: []const u8) !void {
         try self.checkpoint();
-        try self.channel.report(wire);
+        if (self.finalizing) return self.channel.report(wire);
+        const remaining = self.timeout_at - std.Io.Clock.boot.now(self.io).nanoseconds;
+        const ms = @divFloor(remaining, std.time.ns_per_ms);
+        if (ms <= 0) return error.StandardRunTimeout;
+        try self.channel.reportWithin(wire, @intCast(@min(ms, 1000)));
     }
 };
+
+const Deadline = struct {
+    boot: [36]u8,
+    at: i128,
+
+    fn bootId(io: std.Io) ![36]u8 {
+        const file = try std.Io.Dir.openFileAbsolute(io, "/proc/sys/kernel/random/boot_id", .{});
+        defer file.close(io);
+        var id: [36]u8 = undefined;
+        if (try file.readPositionalAll(io, &id, 0) != id.len) return error.InvalidBootId;
+        return id;
+    }
+
+    fn persist(io: std.Io, dir: std.Io.Dir, seconds: u32) !void {
+        if (!try exists(io, dir, "deadline")) {
+            const value: Deadline = .{
+                .boot = try bootId(io),
+                .at = std.Io.Clock.boot.now(io).nanoseconds + @as(i128, seconds) * std.time.ns_per_s,
+            };
+            var file = try dir.createFileAtomic(io, "deadline", .{ .permissions = .fromMode(0o600) });
+            defer file.deinit(io);
+            var buffer: [96]u8 = undefined;
+            try file.file.writeStreamingAll(io, try std.fmt.bufPrint(&buffer, "{s}\n{d}", .{ value.boot, value.at }));
+            try file.file.sync(io);
+            try file.link(io);
+        }
+        try phase3.sync(dir);
+    }
+
+    fn load(io: std.Io, dir: std.Io.Dir) !i128 {
+        const file = dir.openFile(io, "deadline", .{ .allow_directory = false, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return 0, // A pre-upgrade claim never gets a fresh budget.
+            else => return err,
+        };
+        defer file.close(io);
+        var bytes: [96]u8 = undefined;
+        const len = try file.readPositionalAll(io, &bytes, 0);
+        return decode(bytes[0..len], try bootId(io));
+    }
+
+    fn decode(bytes: []const u8, boot: [36]u8) !i128 {
+        if (bytes.len <= boot.len + 1 or bytes[boot.len] != '\n') return error.InvalidRunDeadline;
+        const at = try std.fmt.parseInt(i128, bytes[boot.len + 1 ..], 10);
+        if (at <= 0) return error.InvalidRunDeadline;
+        return if (std.mem.eql(u8, &boot, bytes[0..boot.len])) at else 0;
+    }
+};
+
+test "restart preserves the execution deadline and reboot expires it" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{ .iterate = true });
+    defer temp.cleanup();
+    try std.testing.expectEqual(@as(i128, 0), try Deadline.load(io, temp.dir));
+    try Deadline.persist(io, temp.dir, 30);
+    const original = try Deadline.load(io, temp.dir);
+    try std.testing.expect(original > std.Io.Clock.boot.now(io).nanoseconds);
+    try Deadline.persist(io, temp.dir, 300);
+    try std.testing.expectEqual(original, try Deadline.load(io, temp.dir));
+    try std.testing.expectEqual(@as(i128, 0), try Deadline.decode("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n123", @splat('b')));
+}
 
 fn exists(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
     const file = dir.openFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {

@@ -28,12 +28,12 @@ void podtest_control_close(void *channel) {
     grpc_shutdown();
 }
 
-static int unary_wire(grpc_channel *channel, const char *method, const unsigned char *wire, size_t len, unsigned char *out, size_t *size) {
+static int unary_wire(grpc_channel *channel, const char *method, const unsigned char *wire, size_t len, unsigned char *out, size_t *size, unsigned timeout_ms) {
     grpc_slice bytes = grpc_slice_from_copied_buffer((const char *)wire, len);
     grpc_byte_buffer *request = grpc_raw_byte_buffer_create(&bytes, 1), *response = NULL;
     grpc_slice_unref(bytes);
     grpc_completion_queue *cq = grpc_completion_queue_create_for_next(NULL);
-    gpr_timespec deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_seconds(10, GPR_TIMESPAN));
+    gpr_timespec deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(timeout_ms, GPR_TIMESPAN));
     grpc_call *call = grpc_channel_create_call(channel, NULL, 0, cq, grpc_slice_from_static_string(method), NULL, deadline, NULL);
     grpc_metadata_array initial, trailing;
     grpc_metadata_array_init(&initial);
@@ -79,11 +79,15 @@ static int unary_wire(grpc_channel *channel, const char *method, const unsigned 
     return rc;
 }
 
-static int unary(grpc_channel *channel, const char *method, ProtobufCMessage *message, unsigned char *out, size_t *size) {
+static int unary_with_timeout(grpc_channel *channel, const char *method, ProtobufCMessage *message, unsigned char *out, size_t *size, unsigned timeout_ms) {
     unsigned char wire[4096];
     if (protobuf_c_message_get_packed_size(message) > sizeof(wire)) return -1;
     size_t len = protobuf_c_message_pack(message, wire);
-    return unary_wire(channel, method, wire, len, out, size);
+    return unary_wire(channel, method, wire, len, out, size, timeout_ms);
+}
+
+static int unary(grpc_channel *channel, const char *method, ProtobufCMessage *message, unsigned char *out, size_t *size) {
+    return unary_with_timeout(channel, method, message, out, size, 10000);
 }
 
 struct identity { char *invoker, *epoch, *attempt, *run; unsigned char token[32]; };
@@ -261,10 +265,10 @@ int podtest_matches_artifact_event(const unsigned char *wire, size_t len, const 
     return match;
 }
 
-int podtest_control_report(void *channel, const unsigned char *wire, size_t len) {
+int podtest_control_report(void *channel, const unsigned char *wire, size_t len, unsigned timeout_ms) {
     if (!len || len > 4096) return -1;
     unsigned char response[128]; size_t response_len = sizeof(response);
-    int rc = unary_wire(channel, METHOD("Report"), wire, len, response, &response_len);
+    int rc = unary_wire(channel, METHOD("Report"), wire, len, response, &response_len, timeout_ms);
     if (rc) return rc;
     Podtest__Invoker__V1__Acknowledgement *ack = podtest__invoker__v1__acknowledgement__unpack(NULL, response_len, response);
     if (!ack) return -1;
@@ -272,10 +276,10 @@ int podtest_control_report(void *channel, const unsigned char *wire, size_t len)
     return 0;
 }
 
-int podtest_control_renew(void *channel, struct identity *id, struct renewed_result *out) {
+int podtest_control_renew(void *channel, struct identity *id, struct renewed_result *out, unsigned timeout_ms) {
     Lease lease = lease_for(id);
     unsigned char response[128]; size_t n = sizeof(response);
-    int rc = unary(channel, METHOD("RenewLease"), &lease.base, response, &n);
+    int rc = unary_with_timeout(channel, METHOD("RenewLease"), &lease.base, response, &n, timeout_ms);
     if (rc) return rc;
     Podtest__Invoker__V1__RenewLeaseResponse *decoded = podtest__invoker__v1__renew_lease_response__unpack(NULL, n, response);
     if (!decoded) return -1;

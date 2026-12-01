@@ -53,8 +53,8 @@ extern fn podtest_encode_artifact_event(*Identity, [*:0]const u8, [*:0]const u8,
 extern fn podtest_encode_result_event(*Identity, [*:0]const u8, *const ResultFields, *const [16]u8, u64, i64, [*]u8, usize) usize;
 extern fn podtest_encode_progress_event(*Identity, [*:0]const u8, c_uint, ?[*:0]const u8, *const [16]u8, u64, i64, [*]u8, usize) usize;
 extern fn podtest_matches_artifact_event([*]const u8, usize, [*:0]const u8) c_int;
-extern fn podtest_control_report(*anyopaque, [*]const u8, usize) c_int;
-extern fn podtest_control_renew(*anyopaque, *Identity, *Renewed) c_int;
+extern fn podtest_control_report(*anyopaque, [*]const u8, usize, c_uint) c_int;
+extern fn podtest_control_renew(*anyopaque, *Identity, *Renewed, c_uint) c_int;
 
 pub const ArtifactEvent = struct {
     identity: Identity,
@@ -201,12 +201,20 @@ pub const Channel = struct {
     }
 
     pub fn report(self: Channel, wire: []const u8) !void {
-        try status(podtest_control_report(self.handle, wire.ptr, wire.len));
+        return self.reportWithin(wire, 10_000);
+    }
+
+    pub fn reportWithin(self: Channel, wire: []const u8, timeout_ms: u32) !void {
+        try status(podtest_control_report(self.handle, wire.ptr, wire.len, timeout_ms));
     }
 
     pub fn renew(self: Channel, identity: *Identity) !Renewed {
+        return self.renewWithin(identity, 10_000);
+    }
+
+    pub fn renewWithin(self: Channel, identity: *Identity, timeout_ms: u32) !Renewed {
         var result: Renewed = undefined;
-        try status(podtest_control_renew(self.handle, identity, &result));
+        try status(podtest_control_renew(self.handle, identity, &result, timeout_ms));
         return result;
     }
 

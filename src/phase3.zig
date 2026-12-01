@@ -275,8 +275,9 @@ pub const Service = struct {
         var refreshed: rpc.Claim = undefined;
         for (0..3) |attempt| {
             if (!guard.active(now(io))) return error.LeaseInactive;
+            _ = try self.options.remainingTimeout(io);
             if (guard.deadline_ns - now(io).monotonic_ns <= 30 * std.time.ns_per_s) {
-                const renewed = try self.channel.renew(&identity);
+                const renewed = try self.channel.renewWithin(&identity, try self.options.remainingTimeout(io));
                 if (renewed.cancel_requested != 0) return error.RunCancellationRequested;
                 const expires = renewed.expires;
                 const received = now(io);
@@ -313,6 +314,7 @@ pub const Service = struct {
                 error.ArtifactHttpRejected, error.ArtifactTimeout, error.ArtifactTransientFailure => if (attempt == 2) return err,
                 else => return err,
             }
+            _ = try self.options.remainingTimeout(io);
             try self.channel.claim(&identity, true, &refreshed);
             if (!std.mem.eql(u8, &identity.token, &refreshed.token)) return error.LeaseIdentityMismatch;
             current = try pinned.withRefreshedUrls(refreshed.artifacts());

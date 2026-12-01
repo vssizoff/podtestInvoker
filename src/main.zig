@@ -2,6 +2,7 @@ const std = @import("std");
 
 test {
     if (@import("build_options").artifact_control) _ = @import("standard/report.zig");
+    if (@import("build_options").standard_worker) _ = @import("standard_worker.zig");
 }
 const core = @import("core.zig");
 const linux = std.os.linux;
